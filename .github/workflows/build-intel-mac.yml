@@ -165,7 +165,10 @@ jobs:
             'Download the .dmg installer below. A .zip is included only when produced by the upstream build.' \
             'Unsigned and not notarized. Built from upstream master; not an official DeepSeek release.' \
             'SHA256SUMS.txt contains checksums. source.json identifies the exact source commit.' \
-            'The automatic Source code archives contain this automation repository. Application source is linked above.' > ../release-notes.md
+            'The automatic Source code archives contain this automation repository. Application source is linked above.' '' \
+            '### 支持这个项目 / Support this project' '' \
+            "如果这个 Intel Mac 版本对你有帮助，欢迎给[这个仓库]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY)点个 ⭐ Star！谢谢支持。" '' \
+            "If this Intel Mac build is useful to you, please give [this repository]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY) a ⭐ Star! Thanks for your support." > ../release-notes.md
           retry() {
             for attempt in 1 2 3; do
               if "$@"; then return 0; fi
