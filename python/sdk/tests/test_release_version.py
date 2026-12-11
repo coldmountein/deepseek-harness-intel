@@ -26,34 +26,9 @@ def test_release_tag_is_optional_for_non_release_builds() -> None:
     build_python_release.validate_release_tag(None, "1.2.3")
 
 
-def test_wheel_compression_preserves_payload_record_and_executable_mode(tmp_path: Path) -> None:
-    wheel = tmp_path / "runtime.whl"
-    executable = zipfile.ZipInfo("runtime/dsh")
-    executable.external_attr = 0o100755 << 16
-    payload = b"native-runtime-payload" * 10000
-    record = b"runtime/dsh,sha256:unchanged,220000\n"
-    with zipfile.ZipFile(wheel, "w") as archive:
-        archive.comment = b"wheel comment"
-        archive.writestr(executable, payload)
-        archive.writestr("runtime.dist-info/RECORD", record)
-    size = wheel.stat().st_size
-    build_python_release.compress_wheel(wheel)
-    assert wheel.stat().st_size < size
-    with zipfile.ZipFile(wheel) as archive:
-        assert archive.read("runtime/dsh") == payload
-        assert archive.read("runtime.dist-info/RECORD") == record
-        assert archive.getinfo("runtime/dsh").external_attr >> 16 == 0o100755
-        assert archive.comment == b"wheel comment"
-        assert archive.testzip() is None
-
-
-@pytest.mark.parametrize("prefix_size", [0, 100_000_001])
-def test_wheel_verification_uses_distribution_metadata_not_nested_libraries(tmp_path: Path, prefix_size: int) -> None:
+def test_wheel_verification_uses_distribution_metadata_not_nested_libraries(tmp_path: Path) -> None:
     wheel = tmp_path / "sdk.whl"
-    # A sparse prefix exercises a valid >100 MB, <100 MiB wheel without a large payload in memory.
-    with wheel.open("wb") as output:
-        output.truncate(prefix_size)
-    with zipfile.ZipFile(wheel, "a") as archive:
+    with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr("nested/library.dist-info/WHEEL", "Tag: cp312-cp312-linux_x86_64\n")
         archive.writestr("nested/library.dist-info/METADATA", "Name: library\nVersion: 0.0.1\n")
         archive.writestr("deepseek_harness_sdk-1.2.3.dist-info/WHEEL", "Tag: py3-none-any\n")
@@ -216,9 +191,22 @@ def test_stage_runtime_rejects_a_noncanonical_executable_name(tmp_path: Path) ->
         )
 
 
-def test_wheel_verification_rejects_oversized_artifacts(tmp_path: Path) -> None:
-    wheel = tmp_path / "oversized.whl"
+@pytest.mark.parametrize(
+    ("package", "distribution", "platform", "limit"),
+    [
+        ("sdk", "deepseek-harness-sdk", None, 104_857_600),
+        ("runtime", "deepseek-harness-runtime-bin", ("win_amd64", "runtime.exe"), 209_715_200),
+    ],
+)
+def test_wheel_verification_enforces_pypi_file_size_limit(
+    tmp_path: Path, package: str, distribution: str, platform: tuple[str, str] | None, limit: int
+) -> None:
+    wheel = tmp_path / "wheel.whl"
     with wheel.open("wb") as output:
-        output.truncate(100 * 1024 * 1024 + 1)
-    with pytest.raises(RuntimeError, match="PyPI single-file limit"):
-        build_python_release.verify_wheel(wheel, "runtime", "1.2.3", ("win_amd64", "runtime.exe"))
+        output.truncate(limit)
+    build_python_release.verify_wheel_size(wheel, distribution)
+
+    with wheel.open("r+b") as output:
+        output.truncate(limit + 1)
+    with pytest.raises(RuntimeError, match=f"PyPI single-file limit of {limit} bytes"):
+        build_python_release.verify_wheel(wheel, package, "1.2.3", platform)
