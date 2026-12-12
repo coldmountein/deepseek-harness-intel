@@ -22,6 +22,7 @@ struct AXProjection {
 struct AXNodeObservation {
     let role: String
     let attribute: (String) throws -> CFTypeRef?
+    let boolean: (String) throws -> Bool?
 }
 
 /// Attribute-setting action names are exactly `Role.Attribute.Set`; every other name is a native action.
@@ -92,6 +93,11 @@ final class AXAccess {
     private let framework: UnsafeMutableRawPointer?
     private let windowFunction: AXWindowFunction?
     private var enabledProcesses: Set<ProcessIdentityKey> = []
+
+    /// Bound each focus query used to attribute input so a busy app cannot stall the event tap or key dispatch.
+    static func forInputObservation(cancellation: CancellationLatch = CancellationLatch()) -> AXAccess {
+        AXAccess(timeout: 0.05, cancellation: cancellation)
+    }
 
     init(timeout: Float, cancellation: CancellationLatch) {
         self.timeout = timeout
@@ -459,7 +465,18 @@ final class AXAccess {
               let after = readSize(), after.width > 0, after.height > 0, before != after else { return result }
         return .success
     }
+    /// An element change that passed every check made before it; `apply` makes it.
+    enum ElementChange {
+        case set(AXUIElement, attribute: String, value: CFTypeRef)
+        case perform(AXUIElement, action: String)
+        /// Select `range` of a text that read `original` when the selection was resolved.
+        case select(AXUIElement, range: CFRange, value: AXValue, original: String)
+    }
     func setAttribute(_ element: AXUIElement, _ attributeName: String, _ value: JSONValue?, expectedRole: String? = nil) throws {
+        try apply(resolveSetAttribute(element, attributeName, value, expectedRole: expectedRole))
+    }
+    /// Validate an attribute write without changing the element.
+    func resolveSetAttribute(_ element: AXUIElement, _ attributeName: String, _ value: JSONValue?, expectedRole: String? = nil) throws -> ElementChange {
         guard let value, value != .null else {
             throw RequestParameters.invalid("\(attributeName) requires a value")
         }
@@ -477,20 +494,36 @@ final class AXAccess {
         let parameter = AXSetterParameter.resolve(role: expectedRole, attribute: attributeName)
         let converted = try parameter.encode(value, attribute: attributeName) { try attribute(element, attributeName) }
         try requireEnabled(element)
-        try prepare(element)
-        let error = AXUIElementSetAttributeValue(element, attributeName as CFString, converted)
-        guard error == .success else { throw failure(error, "set \(attributeName)") }
+        return .set(element, attribute: attributeName, value: converted)
     }
-    /// Perform an action, including attribute-setting operations.
-    func performAction(_ element: AXUIElement, action: String, argument: JSONValue?) throws {
+    /// Validate an action, including attribute-setting operations, without changing the element.
+    func resolveAction(_ element: AXUIElement, action: String, argument: JSONValue?) throws -> ElementChange {
         guard let target = AXAttributeSetTarget(action) else {
             guard argument == nil || argument == .null else {
                 throw RequestParameters.invalid("\(action) is not an attribute-setting action and accepts no argument")
             }
-            try perform(element, action)
-            return
+            try requireEnabled(element)
+            return .perform(element, action: action)
         }
-        try setAttribute(element, target.attribute, argument, expectedRole: target.role)
+        return try resolveSetAttribute(element, target.attribute, argument, expectedRole: target.role)
+    }
+    func apply(_ change: ElementChange) throws {
+        switch change {
+        case .set(let element, let attributeName, let value):
+            try prepare(element)
+            let error = AXUIElementSetAttributeValue(element, attributeName as CFString, value)
+            guard error == .success else { throw failure(error, "set \(attributeName)") }
+        case .perform(let element, let action):
+            try perform(element, action)
+        case .select(let element, let range, let value, let original):
+            try prepare(element)
+            let error = AXUIElementSetAttributeValue(element, "AXSelectedTextRange" as CFString, value)
+            guard error == .success else { throw failure(error, "set text selection") }
+            let actual = try textRange(attribute(element, "AXSelectedTextRange"))
+            guard actual?.location == range.location, actual?.length == range.length, try string(element, "AXValue") == original else {
+                throw NativeFailure(code: "SELECTION_CHANGED", message: "The requested selection was not retained; read fresh state before input")
+            }
+        }
     }
     func pasteCommand(_ pid: Int32, maxElements: Int, maxDepth: Int) throws -> AXUIElement {
         guard let menu = try element(AXUIElementCreateApplication(pid), "AXMenuBar") else {
@@ -534,7 +567,8 @@ final class AXAccess {
         guard let found else { throw NativeFailure(code: "UNSUPPORTED", message: "No standard Paste command is available") }
         return found
     }
-    func selectText(_ element: AXUIElement, text: String, prefix: String?, suffix: String?, mode: String) throws {
+    /// Find the requested text and validate its selection without changing the element.
+    func resolveSelectText(_ element: AXUIElement, text: String, prefix: String?, suffix: String?, mode: String) throws -> ElementChange {
         try requireEnabled(element)
         guard try writable(element, "AXSelectedTextRange") == true, let original = try string(element, "AXValue") else {
             throw NativeFailure(code: "UNSUPPORTED", message: "This control does not expose writable text selection")
@@ -546,13 +580,7 @@ final class AXAccess {
         guard try string(element, "AXValue") == original else {
             throw NativeFailure(code: "STALE_SNAPSHOT", message: "Text changed before selection; read fresh state")
         }
-        try prepare(element)
-        let error = AXUIElementSetAttributeValue(element, "AXSelectedTextRange" as CFString, value)
-        guard error == .success else { throw failure(error, "set text selection") }
-        let actual = try textRange(attribute(element, "AXSelectedTextRange"))
-        guard actual?.location == range.location, actual?.length == range.length, try string(element, "AXValue") == original else {
-            throw NativeFailure(code: "SELECTION_CHANGED", message: "The requested selection was not retained; read fresh state before input")
-        }
+        return .select(element, range: range, value: value, original: original)
     }
     private func textRange(_ raw: CFTypeRef?) throws -> CFRange? {
         guard let raw else { return nil }
@@ -679,8 +707,15 @@ final class AXAccess {
             guard let value = attributes[name] else { throw NativeFailure(code: "NATIVE_ERROR", message: "Missing requested observation attribute") }
             return try Self.batchAttribute(value, name: name)
         }
+        func boolean(_ name: String) throws -> Bool? {
+            // Maps can return a CFNumber in a batch where an individual read supplies the CFBoolean.
+            if let value = attributes?[name], CFGetTypeID(value) == CFNumberGetTypeID() {
+                return try self.booleanValue(fallback(name), attribute: name)
+            }
+            return try self.booleanValue(observed(name), attribute: name)
+        }
         let role = try stringValue(observed("AXRole"), attribute: "AXRole") ?? "AXUnknown"
-        return AXNodeObservation(role: role, attribute: observed)
+        return AXNodeObservation(role: role, attribute: observed, boolean: boolean)
     }
 
     private func enableAX(_ app: AXUIElement, identity: ProcessIdentity) throws {
@@ -796,8 +831,8 @@ final class AXAccess {
         let actionNames = try self.actions(element)
         let writability = try Self.observationWritability(role: role) { try writable(element, $0, forDiscovery: $1) }
         let valueWritable = writability.value
-        let enabled = try booleanValue(observed("AXEnabled"), attribute: "AXEnabled")
-        let selected = try booleanValue(observed("AXSelected"), attribute: "AXSelected")
+        let enabled = try observation.boolean("AXEnabled")
+        let selected = try observation.boolean("AXSelected")
         let selectionWritable = writability.selection
         let selectedRange = AXTextNode.textRoles.contains(role) ? try textRange(observed("AXSelectedTextRange")) : nil
         let selectedText = AXTextNode.textRoles.contains(role) ? try stringValue(observed("AXSelectedText"), attribute: "AXSelectedText") : nil
@@ -808,8 +843,8 @@ final class AXAccess {
         let url: String?
         if let rawURL, CFGetTypeID(rawURL) == CFURLGetTypeID() { url = (rawURL as? URL)?.absoluteString }
         else { url = try stringValue(rawURL, attribute: "AXURL") }
-        let focused = try booleanValue(observed("AXFocused"), attribute: "AXFocused")
-        let expanded = try booleanValue(observed("AXExpanded"), attribute: "AXExpanded")
+        let focused = try observation.boolean("AXFocused")
+        let expanded = try observation.boolean("AXExpanded")
         var node = AXTextNode(index: nil, role: role, title: title, value: value, description: description,
                               actions: actionNames, enabled: enabled, valueWritable: valueWritable,
                               selectionWritable: selectionWritable, selected: selected, selectedRange: selectedRange,

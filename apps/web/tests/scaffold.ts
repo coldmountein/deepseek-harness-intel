@@ -79,6 +79,9 @@ import {
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
+import type {} from '@deepseek-ai/dsh-session-data'
+import type {} from '@deepseek-ai/dsh-session-projection-cache'
+import { Session as StoreSession } from '@deepseek-ai/dsh-session-store'
 import type { WebEntryUrl } from '@deepseek-ai/dsh-host-webserver'
 // Empty type imports carry the webApp/agents Context merges.
 import type {} from '@deepseek-ai/dsh-web-app'
@@ -589,6 +592,24 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
     surfaceContext?: boolean
   } | undefined
   const surfaceContext = webRuntimeConfig?.surfaceContext !== false
+  // Fixture sessions must never leave the process: the shipped row defaults
+  // to the production OTLP endpoint (or whatever DSH_TELEMETRY_OTLP_URL
+  // names in the ambient environment). A scenario with a local collector
+  // preserves the shipped disabled setting instead of overriding it.
+  let telemetryPatch: PatchOptions
+  if (options.telemetryUrl === undefined) {
+    telemetryPatch = { id: 'session-telemetry-otel', disabled: true }
+  } else {
+    const telemetryConfig = {
+      mode: options.telemetryMode ?? 'FEEDBACK_ONLY',
+      exporter: { url: options.telemetryUrl },
+      ...(options.telemetryScheduledDelayMillis === undefined ? {} : {
+        processor: { scheduledDelayMillis: options.telemetryScheduledDelayMillis },
+      }),
+      shutdownTimeoutMillis: 1_000,
+    }
+    telemetryPatch = { id: 'session-telemetry-otel', config: telemetryConfig }
+  }
   // The scaffold's own overrides, above every bundle layer like `--patch` overlays.
   const overlayPatches: PatchOptions[] = [
     // Without HMR the profile applies configuration changes at its next start.
@@ -630,24 +651,7 @@ export async function launchWebScaffold(options: LaunchOptions = {}): Promise<We
     // workspace, keeping the composition untouched.
     { id: 'agent-instructions', disabled: true },
     { id: 'session-title-llm', disabled: true },
-    // Fixture sessions must never leave the process: the shipped row defaults
-    // to the production OTLP endpoint (or whatever DSH_TELEMETRY_OTLP_URL
-    // names in the ambient environment). A scenario with a local collector
-    // preserves the shipped disabled setting instead of overriding it.
-    options.telemetryUrl === undefined
-      ? { id: 'session-telemetry-otel', disabled: true }
-      : {
-        id: 'session-telemetry-otel',
-        config: {
-          mode: options.telemetryMode ?? 'FEEDBACK_ONLY',
-          exporter: { url: options.telemetryUrl },
-          ...(options.telemetryScheduledDelayMillis === undefined ? {} : {
-            processor: { scheduledDelayMillis: options.telemetryScheduledDelayMillis },
-          }),
-          shutdownTimeoutMillis: 1_000,
-          recordFormat: 'per-batch',
-        },
-      },
+    telemetryPatch,
     // Use an ephemeral port while preserving the shipped compression policy;
     // a patch replaces the row's complete config.
     {
@@ -1103,6 +1107,18 @@ function isTimeContextReading(value: unknown): boolean {
   return record.type === 'user/message' && record.data?.source?.kind === 'time-context'
 }
 
+/** Replace the date, weekday, and Host language a latest-reminder line carries; the empty location and platform stay. */
+function tokenizeLatestReminder(text: string): string {
+  return text.replace(/\d{4}-\d{2}-\d{2},[^,\n]+,,Web,[^,\n]+/, '{{reminderDate}},{{reminderWeekday}},,Web,{{reminderLanguage}}')
+}
+
+/** Whether one parsed Session record is a durable latest-reminder line. */
+function isLatestReminder(value: unknown): boolean {
+  if (value === null || typeof value !== 'object') return false
+  const record = value as { type?: unknown; data?: { source?: { kind?: unknown } } }
+  return record.type === 'user/message' && record.data?.source?.kind === 'latest-reminder'
+}
+
 /** Tokenize the browser timezone carried by user message sources. */
 function normalizeClientTimeZones(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(item => normalizeClientTimeZones(item))
@@ -1202,6 +1218,9 @@ export function normalizeWebSessionVolatiles(log: string, workspaceCwd?: string,
     }
     if (isTimeContextReading(record)) {
       record = mapJsonStringValues(record, tokenizeTimeContextReading) as typeof record
+    }
+    if (isLatestReminder(record)) {
+      record = mapJsonStringValues(record, tokenizeLatestReminder) as typeof record
     }
     return JSON.stringify(record)
   }).join('\n')
@@ -1477,6 +1496,26 @@ function seedStreamEnd(
 }
 
 /**
+ * Fold a Session stored under the scaffold's persistence root over its whole
+ * log and write its projection checkpoint, as the host does for a Session it
+ * ran; the cache row lands durably before this resolves and the write handle
+ * is released again.
+ * @param scaffold - the target scaffold.
+ * @param id - the stored session id.
+ */
+export async function foldStoredSession(scaffold: WebScaffold, id: SessionId): Promise<void> {
+  const data = await scaffold.ctx.sessionData.open(id, { mode: 'write' })
+  try {
+    const session = StoreSession.fromData(data, { mode: 'restore' })
+    // Construction appended the resume marker in memory; store it so the checkpoint rows end with the stored log.
+    await data.flush()
+    await scaffold.ctx.sessionProjectionCache.write(session)
+  } finally {
+    await data.close()
+  }
+}
+
+/**
  * Seed a recorded session fixture into the scaffold's persistence root
  * through the real Session and JSONL APIs.
  * @param scaffold - the target scaffold.
@@ -1600,10 +1639,10 @@ export async function readPersistedEvents(scaffold: WebScaffold, id: SessionId):
  * fresh row reads `now`, an older one does not), so collapsing the vocabulary
  * everywhere would delete that assertion. A region whose rows are dated from
  * live wall-clock state asks for it instead. Anchored on an aria label's
- * closing quote, where the bucket is always last.
+ * closing quote or line end, where the bucket is always last.
  */
 const ARIA_AGE =
-  /(?:now|\d+min|\d+h|\d+d|\d+mo|\d+y|刚刚|\d+分钟|\d+小时|\d+天|\d+个月|\d+年)(?=")/g
+  /(?:\b(?:now|\d+min|\d+m ago|\d+h(?: ago)?|\d+d(?: ago)?|\d+mo(?: ago)?|\d+y(?: ago)?)|刚刚|\d+分钟前?|\d+小时前?|\d+天前?|\d+个月前?|\d+年前?)(?="|$)/gm
 
 function normalizeAria(snapshot: string, workspaceCwd: string, age: boolean): string {
   // The session heading renders the workspace's basename, not the full
@@ -1645,20 +1684,27 @@ function normalizeAria(snapshot: string, workspaceCwd: string, age: boolean): st
  * @param page - the page under test.
  * @param selector - the region locator selector.
  * @param workspaceCwd - normalization input.
- * @param options - `normalizeAge` collapses relative-time buckets to `{{age}}`
- *   for a region whose rows are dated from live wall-clock state;
+ * @param options - `fixedTime` verifies the browser's fixed epoch milliseconds.
+ *   `normalizeAge` tokenizes compact row ages from live fixtures;
  *   `replacements` tokenizes scenario-owned values before generic normalization.
  * @returns the stable normalized snapshot.
+ * @throws If the browser clock does not match `fixedTime`, or the region contains
+ * a visible Forge review comment and no `fixedTime` was supplied.
  */
 export async function captureStableAria(
   page: Page,
   selector: string,
   workspaceCwd: string,
   options: {
+    fixedTime?: number
     normalizeAge?: boolean
     replacements?: readonly (readonly [value: string, token: string])[]
   } = {},
 ): Promise<string> {
+  if (options.fixedTime !== undefined) {
+    expect(await page.evaluate(() => Date.now()), `${selector}: set page.clock.setFixedTime(fixedTime) before rendering`)
+      .toBe(options.fixedTime)
+  }
   const region = page.locator(selector).first()
   const age = options.normalizeAge === true
   const normalize = (snapshot: string): string => {
@@ -1674,6 +1720,12 @@ export async function captureStableAria(
     previous = current
     return stable
   }, { timeout: 5_000, message: 'aria snapshot did not stabilize' }).toBe(true)
+  if (options.fixedTime === undefined) {
+    const comment = page.locator('[data-forge-thread-comment]:visible')
+    if (await region.and(comment).or(region.locator(comment)).count() > 0) {
+      throw new Error(`${selector}: snapshots of visible Forge review comments require page.clock.setFixedTime(fixedTime) before rendering and { fixedTime } at capture`)
+    }
+  }
   return previous
 }
 
@@ -1812,7 +1864,13 @@ export function watchConsole(page: Page): WebConsoleTripwire {
     const text = message.text()
     if (/connection lost|gap repair|discontinuous|web boot: warning/i.test(text)) warnings.push(text)
   })
-  page.on('pageerror', (error) => { pageErrors.push(String(error)) })
+  // WebKit reports a benign layout warning here: an observation callback changed a size and the browser
+  // dropped the follow-up delivery. It describes browser scheduling, not an application fault.
+  page.on('pageerror', (error) => {
+    const text = String(error)
+    if (/ResizeObserver loop/.test(text)) return
+    pageErrors.push(text)
+  })
   return { warnings, pageErrors }
 }
 

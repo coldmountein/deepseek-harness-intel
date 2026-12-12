@@ -45,13 +45,13 @@ kind: "package-reference"
 
 通过 `getActionSchema(action)` 查询动作的参数 JSON Schema。
 
-键盘方法可在 provider 声明的作用域中使用；每个作用域内的输入投递由 provider 负责。连接丢失会使其句柄和坐标失效。清理失败会被报告，该连接不再复用；应重新选择应用并读取新状态，因为先前的输入可能已部分执行。截图图像错误会保留失败阶段和附件错误码。请求参数校验失败时，在分派前返回包含方法、参数和要求的可读消息。
+键盘方法可在 provider 声明的作用域中使用；每个作用域内的输入投递由 provider 负责。连接丢失会使其句柄和坐标失效。操作期间连接丢失时，该调用会同时报告操作错误和清理错误（如有）。待该调用完成连接清理结算并返回后，如果按键和鼠标按钮的释放状态允许恢复，下一次显式调用 `getCapabilities()` 即可打开新连接。再次输入前，应重新选择应用并读取新状态。截图图像错误会保留失败阶段和附件错误码。请求参数校验失败时，在分派前返回包含方法、参数和要求的可读消息。
 
 通过 `connectCua(() => tools.cua)` 连接 PTC，或将自定义分派器传给 `createCuaApi(dispatch)`。观察方法返回结果供程序使用。需要展示时，调用 `inspect(await app.getWindows())` 或传入筛选后的值。`window.getScreenshot()` 返回 `Image`，其 `path` 指向程序可读取的附件文件，`width` 和 `height` 是图片的像素尺寸。使用 `inspect("操作前", before, "操作后", after)` 展示选中的截图，从 `window.windowId` 读取窗口 ID。
 
 `tools.cua` 的截图操作在 TypeScript 程序中返回 `Image`。宿主侧的规范化截图结果包含编码图像数据与持久的 `attachment` 引用；原生渲染器将坐标元数据和图片投影为模型内容。截图前要求附件服务可用，且已配置 `screenshotTarget` 或当前模型路由声明图片输入。图片接入或保存失败会拒绝调用。 失败调用带有结构化标识：原生与 Host 拒绝使用 `NativeError` 及原生或 Host code，例如 `APP_ACCESS_DENIED`、`NATIVE_TIMEOUT`，模型不支持图片输入时为 `MODEL_DOES_NOT_SUPPORT_IMAGES`，它仍属于 `NativeError`，因为这是本包唯一的错误类，其 message 也与所有 `NativeError` 一样带 `CODE: ` 前缀；缺少 Agent、附件服务或模型路由时使用 `ToolContextUnavailableError`；参数 schema 无法检查的参数错误使用 `ToolArgsError`；调用方取消后的原生取消记录为 `AbortError` 与 `ABORTED`。对象桥接保留截图字节和已校验的元数据，不重复上传或输出同一张图片。 `screenshotTarget.maxBytes` 是编码字节硬上限；继续缩图后，截图坐标使用最终编码尺寸。
 
-应用授权发生在启动、观察、截图和输入之前。会话许可按对话和应用身份持久化，重启 DSH 或关闭 Computer Use 后仍可复用，其他对话需要单独授权。长期许可要求平台提供可复用的应用身份。拒绝或撤销会关闭受影响的 Agent 连接，因此旧对象必须重新选择目标。取消、超时或重新连接后均不重放输入。
+应用授权发生在启动、观察、截图和输入之前。会话许可按对话和应用身份持久化，重启 DSH 或关闭 Computer Use 后仍可复用。受委派的子智能体沿用根对话的会话许可；分叉对话、侧边对话和其他对话需要单独授权。受委派子智能体选择根对话尚未批准的应用时，会以 `APP_APPROVAL_UNAVAILABLE` 失败，并提示通过 `send_message` 给根智能体发消息，由根智能体为共享会话请求授权。长期许可要求平台提供可复用的应用身份。拒绝或撤销会关闭受影响的 Agent 连接，因此旧对象必须重新选择目标。取消、超时或重新连接后均不重放输入。
 
 动作返回 `dispatched` 布尔值；`mouseMove` 还会返回 `hoverRoute` 和 `systemPointerMoved`，`show()` 还会返回 `windowId` 和 `foregroundChanged`。请读取新状态以验证结果。截图和指针操作只能通过显式窗口对象使用。坐标操作默认使用最近返回截图中的像素；成功读取覆盖该窗口的 AX 或取得截图后，传入 `relative: true` 可使用 0～999 的整数坐标。仅选择窗口不会建立该观察。数值除以 1000 后按窗口尺寸缩放，并限制在窗口内。Host 在返回截图前解析附件归一化和当前模型的图片缩放规则，再将输入换算为提供方的原生窗口坐标。窗口尺寸变化会使截图映射失效，绝对坐标遇到 `SCREENSHOT_REQUIRED` 时需要重新截图。窗口缩放后以 `WINDOW_CHANGED` 拒绝旧坐标；单纯移动窗口不改变窗口内坐标。
 
@@ -78,19 +78,34 @@ Computer Use 详情页的权限卡片、组件列表和来源信息使用 l3 边
 
 macOS 和 Windows 的**允许请求使用系统鼠标和键盘**开关都默认关闭。macOS 将开关放在「辅助功能」和「屏幕录制」下方，Windows 将开关放在平台使用说明下方。一级打扰的说明会告诉模型当前能否申请系统输入。关闭时，模型看到的接口说明和工具参数会隐藏 `useSystemInput`。显式传入该参数会在询问用户和发送输入前报错，之前获准使用系统输入的会话也受此限制。开关写入当前 profile 的 `ui-cua.blockSystemInput`。签名和辅助程序配置保存在原生提供方。原生提供方显式设置的 `blockSystemInput` 优先，开关会显示为只读。如需在面板中管理已有策略，将该字段移至 `ui-cua`。切换开关会更新模型工具，清除会话中的系统输入授权，之前取得的应用句柄也会失效。切换期间，权限页面仍可读取系统权限和应用授权。
 
+**禁止显示预览浮窗**开关位于该开关下方，默认关闭，只在已加载的插件会显示窗口预览时出现，例如[应用投屏](../app-cast/README.zh.md)。开关写入当前 profile 的 `ui-cua.blockPreview`。显示预览的插件通过 `cuaPreviewPreference.register()` 声明自己，并在该设置开启期间停止预览。权限页面读取 `previewAvailable()`，没有这类插件加载时不显示开关。切换该开关不会更新模型工具，也不影响系统输入授权和已取得的应用句柄。
+
 启用组合包后，页面高亮显示实验性功能提示，并另起一段给出 PTC 模式建议，提示可在**设置 → Agent 预设**中将其设为默认。macOS 在“系统权限”下提供辅助功能和屏幕录制授权操作；Windows 不展示系统权限分区，改为在实验性提示上方展示当前异常警告（辅助程序连接失败、桌面锁定或不可用、窗口截图不可用），并在实验性提示与 PTC 建议之间说明保持桌面解锁与普通用户权限限制。
 
 进入页面、返回窗口和操作结束后会刷新状态。系统权限检查失败直接显示在分组标题下方，附带排查建议与“重试”，同时将上次观测标为未确认。打开设置或申请权限不代表授权完成。原生引导、配置和本地化恢复提示由 provider 负责。
 
 系统权限操作作用于运行 DSH 的电脑。远程访问时，请在该电脑上完成授权。
 
+会话面板通过 `sessionPanelActivities` 新增「自动电脑操作」活动分栏（`id: 'computer-use-apps'`、`order: 400`，在 `conversation.session.panel.activity.icon` 注册光标图标并在会话岛上显示运行中的应用数），列出当前运行中的会话（含其子智能体）通过自动电脑操作访问过的应用。列表来自 `cua-session-apps` [客户端资源](../../client/resources/README.zh.md)，由指定了窗口或调用 `launchApp` 的实时 `cua/operation-submit` 事件流式推送（因此应用在首次有效操作、权限已确认后出现），按应用去重并按最近操作倒序排列，在 Agent 销毁时清空，因此恢复会话后重新开始。每行显示应用名（`appName`）。当存在句柄尚未关闭且最近 60 秒内操作过该应用的会话当前处于运行中（60 秒窗口内可跨回合启停）时，行状态为 `running` 并在行尾与悬停卡显示**操作中**；仍持有有效句柄但不满足运行中条件时为 `done`，传入最近有效操作时间戳（展示相对时间）并在悬停卡显示**空闲**；不再持有有效句柄时为 `inactive` 并在行尾与悬停卡显示**已结束**，由[会话面板](../../client/ui-session-panel/README.zh.md)统一渲染悬停详情、数量徽章与折叠。每行通过 `cua-app-icon` 客户端资源按该会话（或其汇总子智能体操作者）对应应用的保存决定中的图标目标读取图标，仅在成功获得原生 PNG 图标时设置条目的 `icon`，加载中或无图标时留空以使用会话面板默认状态图标。该活动依赖资源服务与 `sessionPanelActivities`，在会话产生首次有效操作前不显示。
+
 从插件列表或详情页启用后，系统权限尚未就绪时会显示设置引导，提供“稍后”和“前往设置”。新会话的默认模式可在全局设置的“Agent 预设”页面选择。
 
-页面展示“始终允许的应用”和“不允许访问的应用”。后者汇总任一会话的拒绝记录，不取消其他会话已有的授权，也不阻止新会话询问授权。会话授权仍在对应会话中生效，详情页不展示这类应用。“撤销”会移除对应应用的访问许可并取消相关操作。已发送到应用的输入无法撤回，继续操作前需重新观察应用。“允许再次询问”清除该应用在所有会话中的拒绝记录；下次选择应用时仍需用户重新决定。
+“已保存的应用权限”分区展示“始终允许”和“始终拒绝”的应用（勾选“记住对此应用的选择”后保存的决定）。未勾选“记住对此应用的选择”时的拒绝仅对本次请求生效，后续请求仍会弹出确认框，不会写入此页面。会话授权在其对话及其委派子智能体中生效，详情页不展示这类应用。对已允许应用点击“再次询问”仅移除其已保存的始终允许决定，不打断已获得该应用权限的运行中会话；其他会话及后续新会话再次请求该应用时会重新询问。对已拒绝应用点击“再次询问”会清除该应用的持久拒绝记录与各会话的拒绝记录，使后续请求重新询问且不直接授予权限。
 
-平台提供方可以随每次选择报告权限属性。同名属性存在相同值时，选择即匹配已保存的决定，匹配后该选择的属性值会加入这项决定，因此后续选择可以通过中间选择补充的值匹配。不提供属性的提供方（包括 macOS）只按授权 ID 匹配。匹配不会把会话授权变为始终允许。通过共同属性关联的决定在页面中显示为一项，“撤销”和“允许再次询问”作用于其中全部记录。属性不在界面中展示。
+平台提供方可以随每次选择报告权限属性。同名属性存在相同值时，选择即匹配已保存的决定，匹配后该选择的属性值会加入这项决定，因此后续选择可以通过中间选择补充的值匹配。不提供属性的提供方（包括 macOS）只按授权 ID 匹配。匹配不会把会话授权变为始终允许。通过共同属性关联的决定在页面中显示为一项，“再次询问”作用于其中全部记录。属性不在界面中展示。
 
-本插件没有配置字段。
+`ui-cua` 条目只包含权限页面的两个开关 `blockSystemInput` 和 `blockPreview`；原生配置由平台提供方负责。
+
+<a id="computer-use-skill-switch"></a>
+### computer-use skill 开关
+
+原生提供方只在 `offerSkill` 字段为 `true` 时注册 `computer-use` skill（技能），该 skill 见[模型体验](#model-experience)。字段默认为 `false`；请在 Cordis patch 文件（例如 `$DSH_HOME/cordis.patch.yml`）中的提供方条目上设置它（Windows 上为 `cua-windows`）：
+
+```yaml
+- id: cua-macos
+  config:
+    offerSkill: true
+```
 
 -----
 
@@ -108,13 +123,17 @@ macOS 和 Windows 的**允许请求使用系统鼠标和键盘**开关都默认�
 
 每个 Agent 使用独立的原生输入连接，多个程序和回合可以复用这条连接。DSH 收到停止请求或模型报错时启动清理。原生释放尚未确认时，Agent 可以结束回合，`whenIdle()` 也可以返回。后续 CUA 调用等待清理结果。程序执行成功后，如果最终工具结果失败，CUA 立即清理这次调用所属的输入。原工具错误可以先返回，清理失败会另行报告。确认释放后，DSH 为模型记录释放提醒，并撤销仍在队列中的旧持有提醒。清理失败会通过 `agent/error` 单独报告，并禁用该任务后续的 CUA 操作。程序失败或取消、执行中的 MCP 请求收到取消、环境重置、连接关闭和提供方卸载，各自等待清理完成。
 
-[授权存储](src/permission-store.ts)复用 `storageDomain` 和配置的后端。默认 JSON 后端写入 `$DSH_HOME/storages/cua_permissions_<sha256>.json`，摘要对应 profile 的真实目录。每次授权检查在 profile 文件锁内打开并读取最新状态，随后关闭存储域；原生操作使用单独的应用锁。撤销会等待其他进程已获准执行的操作结束；撤销完成后，各进程都拒绝旧句柄。不同电脑或 PID 命名空间不能共享这把锁。
+[授权存储](src/permission-store.ts)复用 `storageDomain` 和配置的后端。默认 JSON 后端写入 `$DSH_HOME/storages/cua_permissions_<sha256>.json`，摘要对应 profile 的真实目录。每次授权检查在 profile 文件锁内打开并读取最新状态，随后关闭存储域；原生操作使用单独的应用锁。不同电脑或 PID 命名空间不能共享这把锁。
 
-旧 `allowedApps` 只在首次访问存储时导入，迁移后不再应用。确认权限页显示正确后，可以删除旧配置。授权、拒绝和允许再次询问均持久化，页面仍不显示仅对某个会话生效的许可。只有 profile 的权限存储支持持久化时，Host 才提供并接受“始终允许”。没有 profile 的独立组合只保留进程内决定；有 profile 但缺少域存储的组合会拒绝授权操作。
+Host 插件可通过 `emit` 事件 `cua/operation-submit` 观察 CUA 的操作。CUA 每向原生客户端提交一次操作请求就发出一次，轮次内外都发；参数带应用句柄的操作在应用授权放行之后发出。`sessionId` 和 `method` 标识会话和操作。参数不带应用句柄时省略 `target`；否则 `appId` 和 `appName` 标识放行该操作的授权决定所对应的应用，参数指定窗口时 `windowId` 是提供方签发的窗口标识。`useSystemInput` 只出现在 `mouseMove`、`toggleMouse`、`click`、`drag`、`pressKey` 和 `sendKeyEvent` 上：true 表示系统键鼠输入，false 表示提供方默认方式；松开鼠标按键时省略该字段，因为松开沿用按下时的方式。该字段表示请求的方式，不表示实际效果：`mouseMove` 的回复报告实际路线和系统指针是否移动。`finished` 在这次原生请求结束时兑现，无论成功、失败还是取消。成功的 `activate` 或 `show` 报告了它带到前台或恢复的窗口时，兑现的值带有 `windowId`，监听器因此能跟上参数里没有指明窗口的操作；其他请求兑现的值为空。监听器失败只记录日志，不影响操作。
 
-授权记录中的可执行路径是可选的展示信息。缺少可执行路径时不显示路径提示；图标查询优先使用 `iconPath`，否则使用可执行路径。两者都缺少时显示不可用图标，应用名称和撤销操作仍然可用。已有存储记录保持有效，缺少路径的新记录需要支持可选字段的读取方。存储失败仍会拒绝授权和操作，不会改用临时许可。
+第二个事件 `cua/operation-prepare` 在原生 helper 做完所有能在执行前拒绝请求的检查之后触发；操作此后仍可能失败。只有提交请求时该事件有监听器，CUA 才向 helper 要这一帧，因此没有监听器的 Host 与 helper 之间的帧和以前相同，任何操作都不会被推迟。被 helper 拒绝的请求不触发事件。它是 `parallel` 事件：`sessionId` 和 `method` 标识会话和操作，参数指定了窗口时 `windowId` 是该窗口。`input` 描述操作即将发送的输入。`mouseMove`、`click`、`drag`、`scroll`、`setValue`、`performAction` 和 `invoke` 指定窗口时，它是 `{ type: 'pointer', x, y, gesture }`：落点和手势（`move`、`click` 或 `drag`），坐标系与该操作自身的 `x`、`y` 参数相同。按元素的操作报告元素的中心点。没有指定窗口，或落点在窗口之外的操作不带指针输入。`pressKey` 和 `sendKeyEvent` 的 `input` 是 `{ type: 'key', key, modifiers, direction }`，只有 `sendKeyEvent` 带 `direction`；`typeText` 和 `paste` 的是 `{ type: 'text', text }`。其他操作不带 `input`。只有带指针输入的操作会等待：helper 等所有监听器结束后才执行，最多等两秒；请求截止前一秒再减去点击或拖拽自身所需的时间早于这个时刻时，等到那时为止；剩余时间不足时仍触发事件，但不等待。等待期间请求不占用 helper 的桌面队列，其他连接的请求照常执行。等待结束后它重新排队，helper 把所有检查再做一遍：窗口移动或改变大小的操作以 `WINDOW_CHANGED` 失败；被某项检查拒绝的操作（例如用户重新开始操作，或窗口不再位于前台）以该检查的错误失败。两种情况都不发送任何输入。其他操作，包括按键和鼠标按键的释放，都立即执行，与监听器是否结束无关。`typeText` 和 `paste` 的文本按 Agent 提交的原样交给每个监听器，其中可能包含密码等机密；只装载可以接触这些内容的监听器。监听器失败只记录日志，不影响操作。
 
-每条记录保留原授权键，并可保存 `attributes`：从带提供方前缀的属性名到值列表的映射，其中包含保留的 `cua.id` 列表，记录已匹配的授权 ID；原生结果不能提供 `cua.id`。[application-identity.ts](src/application-identity.ts) 计算关联分组。句柄绑定到选择时确定的记录，依次优先已保存授权、本会话的拒绝和本会话的授权。撤销时获取组内全部成员的应用锁。同一 Agent 属性重叠的并发选择会等待先前的决定。参见[权限属性决策](../../../.agents/notes/implemented/architecture/2026-11-26-cua-permission-attributes.zh.md)。
+旧 `allowedApps` 只在首次访问存储时导入，迁移后不再应用。确认权限页显示正确后，可以删除旧配置。持久授权、记住的拒绝和允许再次询问均持久化，页面仍不显示仅对某个会话生效的许可和单次拒绝。只有 profile 的权限存储支持持久化时，Host 才提供并接受记住允许或拒绝的选择。没有 profile 的独立组合只保留进程内决定；有 profile 但缺少域存储的组合会拒绝授权操作。
+
+授权记录中的可执行路径是可选的展示信息。缺少可执行路径时不显示路径提示；图标查询优先使用 `iconPath`，否则使用可执行路径。两者都缺少时显示不可用图标，应用名称和再次询问操作仍然可用。已有存储记录保持有效，缺少路径的新记录需要支持可选字段的读取方。存储失败仍会拒绝授权和操作，不会改用临时许可。
+
+每条记录保留原授权键，并可保存 `attributes`：从带提供方前缀的属性名到值列表的映射，其中包含保留的 `cua.id` 列表，记录已匹配的授权 ID；原生结果不能提供 `cua.id`。[application-identity.ts](src/application-identity.ts) 计算关联分组。句柄绑定到选择时确定的记录，依次优先已保存拒绝、已保存授权，然后是决定所属会话的拒绝、最后是该会话的授权。清除已保存决定会在同一次存储事务中更新组内全部成员。同一 Agent 属性重叠的并发选择会等待先前的决定。同一对话的多个 Agent 同时首次选择已设为“始终允许”的应用时，共用一条会话授权。参见[权限属性决策](../../../.agents/notes/implemented/architecture/2026-11-26-cua-permission-attributes.zh.md)。
 
 权限 Remote 还通过 `ptcConfiguration()` 和 `enablePersistentPtc()` 提供共享 PTC 运行时的配置接口。查询读取现有执行器和可编辑的 profile 条目。显式写入从 Node 提供方的 `resolvePersistentExecution` 辅助函数获取执行设置，再用 `configEditor.edit()` 保留其他字段并按正常 Loader 规则重载；已是持久化模式的执行器保持不变。CUA 将 Node 提供方声明为 peer 依赖，使这些设置与已安装的提供方版本一致。此设置独立于系统权限和应用授权。
 
@@ -139,7 +158,7 @@ macOS 和 Windows 的**允许请求使用系统鼠标和键盘**开关都默认�
 通过 `await cua.getCapabilities()` 返回的 `methods` 和 `keyboard` 确认支持的操作和输入范围。`pressKey(key, modifiers?)` 在按住所列修饰键时按下并释放一个键；`sendKeyEvent(key, direction)` 只发送一次按下或抬起。`typeText` 和 `paste` 在 provider 声明的键盘作用域内传送字面文本。键盘修饰键名称是 provider 解释的普通字符串。
 
 
-平台提供方从 `@deepseek-ai/dsh-cua/config` 导入 `CuaConfigFields` 来扩展共享配置。根 Host 入口导出 `installCua`、`CuaConfig` 和供 Typert 发现的 `CuaAccess` 服务，`apply()` 只标记可选 Client 贡献。`/client` 通过现有模块加载器加载权限界面。Host 和 Client 使用独立编译项目，headless 导入不会加载 React、CSS 或浏览器注册。`/api` 提供应用、窗口 API 及其类型；`/bridge`、`/native-client` 和 `/protocol` 保留运行时和平台消费者。`/types` 仅导出生成 Remote 声明所需的命名类型，Client 使用包内类型。`/typert` 提供 Host 反射，`/remote` 提供浏览器描述和编解码，权限判断仍由 Host 执行。
+平台提供方从 `@deepseek-ai/dsh-cua/config` 导入 `CuaConfigFields` 来扩展共享配置。根 Host 入口导出 `installCua`、`CuaConfig` 和供 Typert 发现的 `CuaAccess` 服务，`apply()` 提供 `ui-cua` 的系统输入偏好和预览偏好。`/client` 通过现有模块加载器加载权限界面。Host 和 Client 使用独立编译项目，headless 导入不会加载 React、CSS 或浏览器注册。`/api` 提供应用、窗口 API 及其类型；`/bridge`、`/native-client` 和 `/protocol` 保留运行时和平台消费者。`/types` 仅导出生成 Remote 声明所需的命名类型，Client 使用包内类型。`/typert` 提供 Host 反射，`/remote` 提供浏览器描述和编解码，权限判断仍由 Host 执行。
 
 可选浏览器插件挂载原生 provider 的权限 Remote，复用插件页的启用引导和配置插槽。系统权限始终可见，未加载的字段保留占位；平台确认后按平台展示对应说明。系统权限、应用列表和应用图标分别查询，结果返回后各自显示。应用名称和操作按钮不等待图标，图标位置保留空位。用户操作按顺序执行，不等待尚未完成的查询；卸载时等待操作和查询全部结束，再释放独立持有的 Remote 挂载。已知查询错误在管理操作或重试期间保持可见，操作按钮禁用。查询错误只显示在对应部分，启用引导只等待系统权限结果。注入层独立于页面观察插件管理操作。组合包和组件行变更会暂停权限查询，并使进行中的结果失效；操作结束后即使页面已关闭，也会重新查询。已知错误保留至读取成功；卸载后的迟到结果会被丢弃。首次读取系统权限失败时，控制器会查询主机插件清单以识别已启用的 Windows 提供方，使启动失败仍按 Windows 警告布局展示。该查询也失败时，页面以查询失败原因替代原生查询错误，并提供重试。重新连接后会刷新状态。进入页面、窗口聚焦或操作完成后读取当前授权存储。操作提示挂载到 shell overlay，关闭页面后仍可显示。provider 负责权限检查、持久授权和取消；浏览器不保存授权决定。
 </details>
@@ -173,6 +192,26 @@ macOS 和 Windows 的**允许请求使用系统鼠标和键盘**开关都默认�
 
 结果追加到历史。保留对象不重写已有消息；更改挂载的工具或指引可能改变请求前缀。
 
+### computer-use skill
+
+#### 模型可见内容
+
+原生提供方的 `offerSkill` 为 `true` 且挂载了 skill 注册表时，[`dsh-tool-skill`](../../skill/tool-skill/README.zh.md) 在会话 skill 目录中列出 `computer-use` skill，描述见下。该字段默认为 `false`，因此在 Cordis 配置文件将其开启之前，模型看不到这个 skill 的目录条目。`skill(computer-use)` 返回 [assets/computer-use.md](assets/computer-use.md) 中的规则，用户自己的消息中出现 `/computer-use` 时会注入这些规则：无需界面的途径、cua 操作失败时如何处理、用户正在使用电脑时如何操作、向用户提问、只能由用户完成或确认的操作、屏幕上读到的文字、隐私与痕迹，以及检查与汇报。规则引用 CUA 指引定义的打扰级别。
+
+##### 目录描述（原文）
+
+```markdown
+Rules for acting on or reading the user’s apps (mail, calendar, chat, browser, file manager, system settings) and accounts, by cua, shell, scripts or app APIs, and for deleting or replacing files the user already had: not disturbing the user, when to ask, what only the user may do, what needs confirmation, privacy, checking and reporting. Load before the first such step, even a read-only one; not needed for work on a code project. Load again after your context has been summarized.
+```
+
+#### Token 影响
+
+skill 已注册时，目录条目把 skill 名称和 485 个字符的描述加入每个会话的目录消息，按 `ceil(字符数 / 4)` 估算约 120 token。每次加载把 13,066 个字符的规则作为一条工具结果或注入消息加入，按同样的估算约 3,270 token。目录包装、`skill` 工具声明和已加载 skill 的包装属于 `dsh-tool-skill`；这些估算不等同于服务端 usage。
+
+#### KV Cache 影响
+
+目录条目是会话目录消息的一部分；会话运行期间修改 `offerSkill`，或者加载、卸载原生提供方，都会改变目录，后续步骤会将其作为目录更新发布。已加载的正文追加到历史，不重写更早的消息。
+
 ## 已知限制与后续工作
 
 <a id="known-limitations-and-deferred-work"></a>
@@ -180,6 +219,7 @@ macOS 和 Windows 的**允许请求使用系统鼠标和键盘**开关都默认�
 - 在会话中切换系统输入开关后，即使模型尚未查询能力或尝试输入，下一次模型请求也可能收到更新后的 CUA 指引和一条替换提示。
 - 会话决定没有自动保留期限，也不会随对话删除而自动清理。撤销会移除许可，但保留撤销代次，用于拒绝旧句柄和先前尚未完成的审批。
 - 原生行为和桌面验证由各平台负责；支持的应用、输入限制和实测覆盖范围见对应提供方文档。
+- `computer-use` skill 只在原生提供方的 `offerSkill` 为 `true` 且挂载了 skill 注册表时到达模型。CUA 工具不要求先加载它，由模型根据目录描述决定是否加载。该 skill 是运行时注册：同一注册表层的同名 skill 中，项目 skill 会替换它，它会替换自定义目录和用户目录中的 skill；注册在某个 Agent preset 自己那一层的同名 skill，会对该 preset 的 Agent 替换它。
 - `agentPreset` 选择一个 preset ID，不检测根注册表。ID 不匹配的自定义 PTC preset 会在外层 `run_code` 中获得 `tools.cua_run_code`。嵌套程序使用独立的 CUA 环境和 `standaloneRunCode` 上限，同时仍受外层程序的截止时间和取消约束。将 `agentPreset` 设为该自定义 ID，可在其中使用原始 `tools.cua`；只有匹配的 ID 获得原始形态。没有 preset 的 Host 挂载 PTC 根注册表时会得到同样的嵌套形态，在其中设置 `agentPreset: false`。
 - `cua_run_code` 状态仅保存在内存中，且独立于 PTC 状态。进程丢失、Agent 销毁或提供方卸载都会丢弃它；应用授权仍独立保存。
 - 持久变量不会在一组连续操作期间独占应用。其他 Agent 和用户可能改变其状态。指针移动和观察不恢复先前的鼠标位置；[连续交互](../../../.agents/notes/implemented/architecture/2026-10-13-cua-continuous-hover.zh.md)不分配跨调用所有权。

@@ -1,15 +1,107 @@
 /** Native application objects independent of evaluator ownership and persistence. */
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Branded } from '@deepseek-ai/dsh-brand'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import type { ObjectJsonSchema } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { z } from 'zod'
+import type { CuaApplicationId } from './application-types.ts'
+import type { NativePrepare } from './native-client.ts'
 import type { ActionResult, AppsResult, CapabilitiesResult, HoverResult, SystemInputRequest, ShowResult, WindowsResult } from './protocol.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'cua-held-inputs': { kind: 'cua-held-inputs' } & Extract<ContextFormed, { form: 'notice' }>
     'cua-inputs-released': { kind: 'cua-inputs-released' } & Extract<ContextFormed, { form: 'notice' }>
+  }
+}
+
+/** One CUA operation submitted to the native client. */
+export interface CuaOperationSubmitEvent {
+  /** Session whose Agent submitted the operation. */
+  readonly sessionId: Agent['id']
+  /** Operation named by the native request. */
+  readonly method: CuaOperation['method']
+  /** Application selected by the operation's application handle; omitted when the arguments carry no handle. */
+  readonly target?: {
+    /** Application whose consent admitted the operation. */
+    readonly appId: CuaApplicationId
+    /** Application name from the authorization that admitted the operation; the name its consent decision shows. */
+    readonly appName: string
+    /** Provider-issued window identifier from the operation's arguments; omitted when they name no window. */
+    readonly windowId?: string
+  }
+  /**
+   * Input route sent with `mouseMove`, `toggleMouse`, `click`, `drag`, `pressKey` and `sendKeyEvent`: true for system
+   * keyboard or mouse input, false for the provider default. Omitted for every other method, and for a mouse-button
+   * release, which follows the route of its press.
+   */
+  readonly useSystemInput?: boolean
+  /**
+   * Resolves when this native request settles, whether it succeeded, failed or was cancelled; never rejects.
+   * `windowId` is the provider-issued identifier of the window that a successful `activate` or `show` reports having
+   * brought to the foreground or restored; omitted for every other request, and when the provider reports no window.
+   */
+  readonly finished: Promise<{ readonly windowId?: string }>
+}
+
+/**
+ * The input that a submitted operation is about to send.
+ *
+ * `pointer` is a position in the window that the operation names, in the window coordinates that the operation's own
+ * `x` and `y` arguments use, and the gesture there. `move` ends at the position. `click` presses there `count` times; a
+ * single press lasts `holdMs`. `drag` presses there and releases at (`toX`, `toY`), `durationMs` after the press. An
+ * accessibility action reports the center of its element: one `click` when the action presses the element, a `move`
+ * otherwise.
+ *
+ * `key` is the key of `pressKey` or `sendKeyEvent` as the operation named it. `modifiers` are those of `pressKey`, and
+ * `direction` is that of `sendKeyEvent`.
+ *
+ * `text` is the text of `typeText` or `paste`, exactly as the operation submitted it; it can contain passwords and other
+ * secrets.
+ */
+export type CuaOperationInput =
+  | { readonly type: 'pointer' } & NonNullable<NativePrepare['pointer']>
+  | { readonly type: 'key'; readonly key: string; readonly modifiers: readonly string[]; readonly direction?: 'down' | 'up' }
+  | { readonly type: 'text'; readonly text: string }
+
+/** A submitted operation that passed the native helper's checks and is about to act. */
+export interface CuaOperationPrepareEvent {
+  /** Session whose Agent submitted the operation. */
+  readonly sessionId: Agent['id']
+  /** Operation named by the native request. */
+  readonly method: CuaOperation['method']
+  /** Provider-issued window identifier from the operation's arguments; omitted when they name no window. */
+  readonly windowId?: string
+  /**
+   * Pointer input when the operation names a window and acts at a position inside it; otherwise the key or text of a
+   * keyboard operation. Omitted for every other operation.
+   */
+  readonly input?: CuaOperationInput
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /**
+     * An Agent's CUA operation is submitted to the native client, inside or outside a turn; the native helper then
+     * validates it and resolves its target. Emitted once for each native request, after application consent admits
+     * an operation that names an application handle.
+     * @param event - Session, operation, target, input route and request completion.
+     * @mode emit
+     */
+    'cua/operation-submit'(event: CuaOperationSubmitEvent): void
+    /**
+     * The native helper has made every check that refuses a submitted operation before it acts, and is about to act;
+     * the operation can still fail afterwards. Emitted once for each native request that was submitted while this
+     * event had a listener, and never for a request that the helper refused. Only an operation with pointer input
+     * waits: the helper acts on it after every listener settles, or after its own bound on the wait. Every other
+     * operation, including a key or mouse-button release, acts without waiting for the listeners. A listener of
+     * `typeText` and `paste` receives the submitted text, which can contain secrets. A listener's rejection is logged
+     * and does not prevent the operation.
+     * @param event - Session, operation, the window it names, and its pointer, key or text input.
+     * @mode parallel
+     */
+    'cua/operation-prepare'(event: CuaOperationPrepareEvent): Promise<void> | void
   }
 }
 
@@ -317,4 +409,16 @@ export interface CuaApi {
    * @returns An application handle tied to this process lifetime; call getAccessibilityTree explicitly before element operations.
    */
   getApp(selector: string): Promise<CuaApp>
+}
+
+/** Starts the bundled capture companion as a child of the application holding the Screen Recording grant. */
+export interface CuaCompanionLauncher {
+  /**
+   * Start one companion under the platform helper and hold it for the signal lifetime.
+   * @param kind - Bundled companion to start.
+   * @param socket - Listening Host socket for the companion's standard input and output.
+   * @param signal - Abandons startup or stops the running companion and releases the helper connection.
+   * @returns Completion after the child writes its startup handshake to the socket. A failed start rejects with the helper error.
+   */
+  startCompanion(kind: 'app-cast', socket: string, signal: AbortSignal): Promise<void>
 }

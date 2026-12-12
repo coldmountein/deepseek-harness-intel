@@ -26,7 +26,9 @@ Enable Computer Use from Plugins on macOS and Windows for existing and new sessi
 
 On macOS or Windows, open **Plugins → More** and switch on **Computer use** in the Experimental plugins list. An enabled bundle also appears in the main plugin list; switching it off returns it to the Experimental plugins list only. Once enabled, the details show usage guidance below the preview and above the settings. On Windows they also explain how to configure the helper.
 
-On macOS, the bundle ships with DSH and updates with it, so enabling it downloads nothing. Published packages contain the signed and notarized helper; users need no compiler. Source Web and development Desktop prepare an ad-hoc helper when enabled. Grant Accessibility and Screen Recording to `DSH Computer Use.app`.
+On macOS, the bundle ships with DSH and updates with it, so enabling it downloads nothing. Published packages contain the signed and notarized helper; users need no compiler. Source Web and development Desktop prepare an ad-hoc helper when enabled. Grant Accessibility and Screen Recording to `DSH Computer Use.app`; Screen Recording also covers the window previews of the **Application cast** row, which is on by default; **Block preview windows** on the permission page stops them. Previews render only in Desktop, and a capture that needs the grant shows the reason with a shortcut to this permission page.
+
+The **Computer Use animations** row, also on by default, draws a border and a virtual pointer on the windows that Computer Use operates; see [`dsh-cua-animations`](../cua-animations/README.md).
 
 For macOS setup and permissions, see the [macOS provider](../cua-macos/README.md). To use your own Windows helper, see how to [build it and set `helperPath`](../cua-windows/README.md#setup). Start Web from the repository root:
 
@@ -55,7 +57,7 @@ Explicit activation runs a read-only permission check, which may start a helper 
 <details>
 <summary>Maintainer details</summary>
 
-The bundle patch mounts the native provider and permission UI with `agentPreset: ptc`. Using the exported `cordis.patch.yml` directly as an overlay bypasses bundle admission; its row-level conditions load the macOS provider only on macOS and the Windows provider only on native Windows. Shared entries alone do not provide computer control. Existing Agent scopes register the tools without changing preset documents. [CUA](../cua/README.md) owns registration and disposal.
+The bundle patch mounts the native provider and permission UI with `agentPreset: ptc`. Using the exported `cordis.patch.yml` directly as an overlay bypasses bundle admission; its row-level conditions load the macOS provider only on macOS and the Windows provider only on native Windows. Shared entries alone do not provide computer control. Existing Agent scopes register the tools without changing preset documents. The patch sets no `offerSkill` on the provider rows, so the `computer-use` skill stays off until a later configuration layer [turns it on](../cua/README.md#computer-use-skill-switch). [CUA](../cua/README.md) owns registration and disposal.
 
 </details>
 
@@ -75,15 +77,15 @@ The bundle patch mounts the native provider and permission UI with `agentPreset:
 
 #### What the model sees
 
-Existing and new PTC sessions receive `cua` through the generated SDK and `run_code`, plus CUA guidance. Other Agents receive `cua_run_code` and the same operation guidance. Disabling withdraws these contributions and disposes the dedicated CUA runtime. [CUA](../cua/README.md) and [PTC](../../ptc-runtime/ptc-runtime-node/README.md#persistent-repl) own the interfaces and output semantics.
+Existing and new PTC sessions receive `cua` through the generated SDK and `run_code`, plus CUA guidance. Other Agents receive `cua_run_code` and the same operation guidance. While the native provider's `offerSkill` is on, the session skill catalog also lists the `computer-use` skill; the field is off by default. Disabling the bundle withdraws these contributions and disposes the dedicated CUA runtime. [CUA](../cua/README.md) and [PTC](../../ptc-runtime/ptc-runtime-node/README.md#persistent-repl) own the interfaces and output semantics.
 
 #### Token effect
 
-CUA activation adds its tool schema and guidance for the selected preset. Disabling removes those contributions; existing PTC execution instructions remain.
+CUA activation adds its tool schema and guidance for the selected preset; with the provider's `offerSkill` on, it also adds one skill catalog entry. Disabling removes those contributions; existing PTC execution instructions remain.
 
 #### KV Cache effect
 
-CUA activation and removal change tool schemas and system guidance; subsequent requests use the updated prefix. PTC keeps its top-level `run_code` transport.
+CUA activation and removal change tool schemas and system guidance; subsequent requests use the updated prefix. Adding or removing the `computer-use` entry appends a new skill catalog message at the next step; earlier messages are not rewritten. PTC keeps its top-level `run_code` transport.
 
 ## Known Limitations and Deferred Work
 
