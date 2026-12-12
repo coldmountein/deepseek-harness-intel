@@ -29,6 +29,7 @@ internal sealed class WindowFeedback
         internal bool Pressed;
         internal double Scale = 1;
         private Win32.Rect? previousBorderRect, previousPointerRect;
+        internal FeedbackPointer? PlacedPointer => previousPointerRect.HasValue ? Pointer : null;
         private bool disposed;
 
         internal Surface(TargetWindow target)
@@ -101,22 +102,21 @@ internal sealed class WindowFeedback
             }
         }
 
-        /// Draws what the owners of the border and of the pointer keep at `now` on the feedback clock. `Gone`
-        /// once neither remains, and `Fading` while either fades and needs a frame for each step.
-        internal Stage Update(long now)
+        /// Draws what the owners keep at `now`. Returns false once both drawings are gone.
+        internal bool Update(long now, bool animated)
         {
             var h = Target.Handle;
             Win32.Rect r = default;
-            var onScreen = Target.IsCurrent && TargetWindow.IsOnScreen(h) &&
-                (Win32.DwmGetWindowAttribute(h, 9, out r, 16) == 0 || Win32.GetWindowRect(h, out r)) &&
-                r.Width > 0 && r.Height > 0;
-            var animated = SystemParameters.ClientAreaAnimation;
+            var hasBounds = Target.IsCurrent && TargetWindow.IsOnScreen(h) &&
+                (Win32.DwmGetWindowAttribute(h, 9, out r, 16) == 0 || Win32.GetWindowRect(h, out r));
+            var scale = hasBounds ? Win32.DisplayScale(h) : 0;
+            var drawable = r.CanShowFeedback(scale);
             // Only a drawing on screen fades; one whose window has left is gone with it.
-            var lit = Lit.At(now, animated && onScreen);
-            var pointed = Pointed.At(now, animated && onScreen);
+            var lit = Lit.At(now, animated && drawable);
+            var pointed = Pointed.At(now, animated && drawable);
             if (lit.Stage == Stage.Gone && pointed.Stage == Stage.Gone)
-                return Stage.Gone;
-            if (!onScreen)
+                return false;
+            if (!drawable)
             {
                 Border.Hide();
                 Pointer?.Show(false, false);
@@ -124,12 +124,8 @@ internal sealed class WindowFeedback
                     Win32.ShowWindowAsync(PointerSource.Handle, 0);
                 previousBorderRect = null;
                 previousPointerRect = null;
-                return Stage.Shown;
+                return true;
             }
-            var fading = lit.Stage == Stage.Fading || pointed.Stage == Stage.Fading ? Stage.Fading : Stage.Shown;
-            var scale = Win32.DisplayScale(h);
-            if (scale == 0)
-                return fading;
             Scale = scale;
             var top = (Win32.GetWindowLongPtr(h, -20) & 8) != 0;
             double logicalWidth = r.Width / Scale;
@@ -184,7 +180,7 @@ internal sealed class WindowFeedback
             {
                 ClosePointer();
             }
-            return fading;
+            return true;
         }
 
         public void Dispose()
@@ -196,15 +192,60 @@ internal sealed class WindowFeedback
     }
 
     private readonly Dictionary<nint, Surface> surfaces = [];
-    // One hook per followed process; a session-wide hook also wakes this STA on every unrelated cursor move.
-    private readonly Dictionary<uint, nint> hooks = [];
+    // Scope object events to the followed processes so unrelated cursor moves do not wake this STA.
+    private readonly Dictionary<uint, nint[]> hooks = [];
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private readonly Dispatcher ui = Dispatcher.CurrentDispatcher;
-    private DispatcherTimer? watch;
-    private WinEvent? listener;
+    private readonly DispatcherTimer watch = new();
+    private long scheduled = long.MaxValue;
+    private readonly WinEvent listener;
     private int pending;
+    private bool reducedMotion;
 
-    private Surface SurfaceFor(TargetWindow target)
+    private bool Animated => !reducedMotion && SystemParameters.ClientAreaAnimation;
+
+    internal void SetReducedMotion(bool reducedMotion)
+    {
+        if (this.reducedMotion == reducedMotion)
+            return;
+        this.reducedMotion = reducedMotion;
+        Refresh();
+    }
+
+    internal WindowFeedback()
+    {
+        watch.Tick += (_, _) =>
+        {
+            watch.Stop();
+            scheduled = long.MaxValue;
+            Refresh();
+        };
+        listener = (_, kind, handle, obj, child, _, _) =>
+        {
+            if (obj != 0 || child != 0 || !surfaces.ContainsKey(handle))
+                return;
+            if (kind == 0x8001 && surfaces.Remove(handle, out var old))
+                old.Dispose();
+            Invalidate();
+        };
+        SystemParameters.StaticPropertyChanged += (_, change) =>
+        {
+            if (change.PropertyName == nameof(SystemParameters.ClientAreaAnimation))
+                Invalidate();
+        };
+    }
+
+    private void Invalidate()
+    {
+        if (Interlocked.Exchange(ref pending, 1) == 0)
+            ui.BeginInvoke(new Action(() =>
+            {
+                Interlocked.Exchange(ref pending, 0);
+                Refresh();
+            }));
+    }
+
+    private Surface? SurfaceFor(TargetWindow target)
     {
         if (surfaces.TryGetValue(target.Handle, out var existing))
         {
@@ -212,41 +253,56 @@ internal sealed class WindowFeedback
                 return existing;
             existing.Dispose();
             surfaces.Remove(target.Handle);
+            Invalidate();
+        }
+        if (!hooks.ContainsKey(target.ProcessId))
+        {
+            nint Track(uint first, uint last)
+            {
+                var hook = SetWinEventHook(first, last, 0, listener, target.ProcessId, 0, 2);
+                if (hook == 0)
+                    Animator.Diagnostic($"NATIVE_TRACKING_HOOK: SetWinEventHook failed for events 0x{first:X4}-0x{last:X4}");
+                return hook;
+            }
+            nint[] handles =
+            [
+                Track(0x8001, 0x800B), // Destroy through location change
+                Track(0x8017, 0x8018), // Cloak and uncloak
+                Track(0x0016, 0x0017), // Minimize and restore
+                Track(0x0003, 0x0003), // Foreground
+            ];
+            if (handles.Contains(0))
+            {
+                foreach (var hook in handles)
+                    if (hook != 0) UnhookWinEvent(hook);
+                return null;
+            }
+            hooks.Add(target.ProcessId, handles);
         }
         var result = new Surface(target);
         surfaces.Add(target.Handle, result);
-        if (watch == null)
-        {
-            watch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
-            watch.Tick += (_, _) => Refresh();
-            watch.Start();
-            listener = (_, kind, handle, obj, child, _, _) =>
-            {
-                if (obj != 0 || child != 0 || handle == 0 || !surfaces.ContainsKey(handle))
-                    return;
-                if (kind == 0x8001)
-                {
-                    if (surfaces.Remove(handle, out var old))
-                        old.Dispose();
-                }
-                if (Interlocked.Exchange(ref pending, 1) == 0)
-                    ui.BeginInvoke(new Action(() =>
-                    {
-                        Interlocked.Exchange(ref pending, 0);
-                        Refresh();
-                    }));
-            };
-        }
-        if (!hooks.ContainsKey(target.ProcessId) &&
-            SetWinEventHook(0x8001, 0x800B, 0, listener!, target.ProcessId, 0, 2) is var hook and not 0)
-        {
-            hooks.Add(target.ProcessId, hook);
-        }
         return result;
     }
 
+    /// Arm one wake-up for the earliest change across all windows. Window events update geometry separately.
+    private void Schedule()
+    {
+        var now = clock.ElapsedMilliseconds;
+        var next = long.MaxValue;
+        foreach (var s in surfaces.Values)
+            next = Math.Min(next, Math.Min(s.Lit.NextUpdate(now), s.Pointed.NextUpdate(now)));
+        if (next == scheduled)
+            return;
+        watch.Stop();
+        scheduled = next;
+        if (next == long.MaxValue)
+            return;
+        watch.Interval = TimeSpan.FromMilliseconds(Math.Max(1, next - now));
+        watch.Start();
+    }
+
     /// Milliseconds a border stays after the operation that lit it, and a pointer after its action; each then fades.
-    private const long GlowMs = 60_000, StayMs = 10_000;
+    private const long GlowMs = 60_000, StayMs = 30_000;
 
     internal void Light(TargetWindow target, string owner)
     {
@@ -254,46 +310,43 @@ internal sealed class WindowFeedback
             return;
         var now = clock.ElapsedMilliseconds;
         var s = SurfaceFor(target);
+        if (s == null) return;
         s.Lit.Hold(owner, now + GlowMs);
-        s.Update(now);
+        s.Update(now, Animated);
+        Schedule();
     }
 
     private void Refresh()
     {
         var now = clock.ElapsedMilliseconds;
-        var fading = false;
         foreach (var item in surfaces.ToArray())
         {
             var s = item.Value;
-            var stage = s.Target.IsCurrent ? s.Update(now) : Stage.Gone;
-            if (stage == Stage.Gone)
+            if (!s.Target.IsCurrent || !s.Update(now, Animated))
             {
                 s.Dispose();
                 surfaces.Remove(item.Key);
             }
-            fading |= stage == Stage.Fading;
         }
         foreach (var pid in hooks.Keys.Where(id => surfaces.Values.All(s => s.Target.ProcessId != id)).ToArray())
         {
-            UnhookWinEvent(hooks[pid]);
+            foreach (var hook in hooks[pid]) UnhookWinEvent(hook);
             hooks.Remove(pid);
         }
-        if (surfaces.Count == 0)
-        {
-            watch?.Stop();
-            watch = null;
-            listener = null;
-        }
-        // A fade steps once for each display frame; otherwise the watch only looks for expired owners.
-        else if (watch is { } timer && TimeSpan.FromMilliseconds(fading ? 16 : 500) is var interval && timer.Interval != interval)
-            timer.Interval = interval;
+        Schedule();
     }
 
     internal void FinishedInput(string owner)
     {
+        var changed = false;
         foreach (var surface in surfaces.Values)
-            if (surface.Acting.Remove(owner))
-                surface.Pointed.Hold(owner, clock.ElapsedMilliseconds + StayMs);
+        {
+            if (!surface.Acting.Remove(owner)) continue;
+            surface.Pointed.Hold(owner, clock.ElapsedMilliseconds + StayMs);
+            changed = true;
+        }
+        // The settled window may already be gone, in which case Light will not run.
+        if (changed) Schedule();
     }
 
     /// The owner's borders and pointers fade out, unless another owner keeps them.
@@ -326,11 +379,13 @@ internal sealed class WindowFeedback
                     if (!target.IsCurrent || !TargetWindow.IsOnScreen(target.Handle))
                         return null;
                     var surface = SurfaceFor(target);
+                    if (surface == null) return null;
                     // A pointer that is fading out stays and plays this action from where it rests.
                     surface.Acting.Add(owner);
                     surface.Pointed.Hold(owner, long.MaxValue);
-                    surface.Update(clock.ElapsedMilliseconds);
-                    return surface;
+                    surface.Update(clock.ElapsedMilliseconds, Animated);
+                    Schedule();
+                    return surface.PlacedPointer != null ? surface : null;
                 },
                 token);
             if (s == null)
@@ -346,9 +401,9 @@ internal sealed class WindowFeedback
             var cooldown = await Invoke<double?>(
                 () =>
                 {
-                    if (SystemParameters.ClientAreaAnimation)
+                    if (Animated)
                         return PointerMotion.Cooldown(clock.Elapsed.TotalSeconds - s.HoldEnd, s.Pressed);
-                    s.EnsurePointer()?.Still(at, cue.Count > 0, to);
+                    s.PlacedPointer?.Still(at, cue.Count > 0, to);
                     s.Pressed = false;
                     return null;
                 },
@@ -362,9 +417,9 @@ internal sealed class WindowFeedback
                 if (next - clock.Elapsed.TotalSeconds is > 0 and var delay)
                     await Task.Delay(TimeSpan.FromSeconds(delay), token);
             }
-            // The target can close during a wait. Its disposed surface draws nothing, and the action ends early.
+            // A target can close or shrink below the minimum size during a wait.
             Task<T?> Draw<T>(Func<FeedbackPointer, T> step) where T : struct =>
-                Invoke<T?>(() => s.EnsurePointer() is { } pointer ? step(pointer) : null, token);
+                Invoke<T?>(() => s.PlacedPointer is { } pointer ? step(pointer) : null, token);
             await Wait(rest);
             if (await Draw(pointer => pointer.Move(at)) is not { } travel)
                 return;

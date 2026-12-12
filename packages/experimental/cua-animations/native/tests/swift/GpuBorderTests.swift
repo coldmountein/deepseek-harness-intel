@@ -72,8 +72,8 @@ struct GpuBorderTests {
     }
 
     /// Waits until `condition` holds; the test fails when it does not hold `seconds` after the call.
-    @MainActor private static func eventually(within seconds: Int, sourceLocation: SourceLocation = #_sourceLocation,
-                                              _ condition: @MainActor () async -> Bool) async throws {
+    @MainActor static func eventually(within seconds: Int, sourceLocation: SourceLocation = #_sourceLocation,
+                                      _ condition: @MainActor () async -> Bool) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
         while !(await condition()) {
             try #require(ContinuousClock.now < deadline, sourceLocation: sourceLocation)
@@ -223,6 +223,22 @@ struct GpuBorderTests {
         let resumed = await frames.drawn.dropFirst(settled)
         #expect(resumed.map(\.grid) == [wider] && resumed.map(\.seconds) == [BorderLighting.entrance])
         border.layout(nil, animated: true)
+    }
+
+    @MainActor @Test func reducedMotionEndsAnActiveEntranceOnTheSameGrid() async throws {
+        let frames = Frames()
+        let border = WindowBorder { grid, seconds, _ in await frames.draw(grid, seconds) }
+        let grid = BorderGrid(size: CGSize(width: 400, height: 200), scale: 2, radius: 16)
+        border.layout(grid, animated: true)
+        try await Self.eventually(within: 20) { await frames.drawn.count >= 1 }
+        border.layout(grid, animated: false)
+        try await Self.eventually(within: 20) { border.installed == grid }
+        let drawn = await frames.drawn
+        #expect(drawn.first?.grid == grid.banded(96))
+        #expect(drawn.last?.grid == grid && drawn.last?.seconds == BorderLighting.entrance)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(await frames.drawn.count == drawn.count)
+        border.layout(nil, animated: false)
     }
 
     private actor Frames {

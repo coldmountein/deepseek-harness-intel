@@ -66,6 +66,11 @@ internal static class PointerChecks
 
     internal static void Run(Action<bool, string> check)
     {
+        static bool CanShow(int width, int height, double scale) =>
+            new Win32.Rect { Right = width, Bottom = height }.CanShowFeedback(scale);
+        check(CanShow(80, 80, 1) && CanShow(120, 120, 1.5), "An 80 by 80 DIP window can show feedback at either scale");
+        check(!CanShow(119, 180, 1.5) && !CanShow(180, 119, 1.5), "Both window dimensions must reach 80 DIP");
+        check(!CanShow(120, 120, 0), "Feedback needs a known display scale");
         OnSta(() =>
         {
             Win32.SetThreadDpiAwarenessContext(-4);
@@ -232,6 +237,10 @@ internal static class PointerChecks
             pointer.Ripple(new Point(10, 20), 1);
             pointer.Tether(new Point(10, 20), new Point(90, 20), pointer.Move(new Point(90, 20), 300));
             check(effects.Children.Count == 2 && Animated(tilt) && Animated(cursor.Children[1]) && Animated(effects), "A drag animates its press, halo, ripple, slide and tether");
+            pointer.Show(true, false);
+            check(!Animated(aura.RenderTransform) && aura.Children.Cast<UIElement>().All(part => !Animated(part.RenderTransform))
+                && effects.Children.Count == 2 && Animated(tilt),
+                "Disabling motion stops the idle aura without cutting an active action short");
             pointer.Show(false, true);
             check(effects.Children.Count == 0 && !Animated(pointer), "A hidden pointer animates nothing");
             pointer.Show(true, false);
