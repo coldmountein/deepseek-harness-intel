@@ -1,18 +1,8 @@
 /**
- * Model-facing Consumer of the `ctx.shell` capability seam. While a job
- * registry is composed, every local call registers its process with `ctx.jobs` as
- * it starts: `run_in_background` returns the id at once, and a foreground call
- * waits on its job until the command finishes or the wait times out, at which
- * point it returns the same id. Without a registry the tool is foreground-only
- * and the executor's deadline kills the command. A call that targets a
- * non-local execution host runs there through `./exec-host.ts`: in the
- * foreground until the command exits or times out, or, with
- * `run_in_background`, as a job bound to the target the call named. The
- * sandbox policy resolved here, or the mode an escalation approved here,
- * travels with the run and that machine enforces it.
- *
- * TODO(permissions): deployment policy belongs in `tools/pre-execute` and
- * sandboxing executors; see docs/architecture.md § Where new behavior goes.
+ * Runs Bash on the selected execution host with the approved sandbox policy. A local foreground timeout
+ * returns the running job ID when a registry exists and kills the command otherwise.
+ * TODO(permissions): Move deployment policy to tools/pre-execute and sandboxing executors.
+ * @see [Running a command](../README.md#running-a-command)
  * @module @deepseek-ai/dsh-tool-bash
  */
 
@@ -69,7 +59,8 @@ export const Config: z<Config> = z.object({
 /** Parsed tool args; execute validates value constraints absent from ParameterSchemaSpec. */
 interface BashToolArgs {
   command: string
-  description: string
+  /** The model schema requires this label, but execution accepts its omission. */
+  description?: string
   timeoutMs?: number
   workdir?: string
   run_in_background?: boolean
@@ -111,7 +102,7 @@ function validateCommandArgs(args: BashToolArgs): void {
   if (args.command.trim().length === 0) {
     throw new ToolArgsError(['invalid command: expected a non-empty string'])
   }
-  if (args.description.trim().length === 0) {
+  if (args.description?.trim().length === 0) {
     throw new ToolArgsError(['invalid description: expected a non-empty string'])
   }
   if (args.timeoutMs !== undefined && (!Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0)) {
@@ -145,22 +136,20 @@ function bashDescription(): string {
  * The command remains the title on both paths; foreground cwd is passed through
  * for the bridge to resolve, while background descriptions remain card content.
  */
-type BashCallArgs = { command: string; description: string; workdir?: string; run_in_background?: boolean }
-
-function presentBashCall(args: BashCallArgs): GenericCallView | TerminalCallView {
+function presentBashCall(args: BashToolArgs): GenericCallView | TerminalCallView {
   if (args.run_in_background === true) {
     return {
       card: 'generic',
       title: args.command,
       kind: 'execute',
       rawInput: args.command,
-      content: [{ type: 'text', text: args.description }],
+      ...args.description !== undefined ? { content: [{ type: 'text' as const, text: args.description }] } : {},
     }
   }
   return {
     card: 'terminal',
     title: args.command,
-    description: args.description,
+    ...args.description !== undefined ? { description: args.description } : {},
     ...args.workdir !== undefined ? { cwd: args.workdir } : {},
   }
 }
@@ -486,13 +475,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       const stopped = attached.stopped()
       return { kind: 'foreground' as const, ...canonicalBashResult(result, spec.workdir), ...stopped !== undefined ? { stopped } : {} }
     }
-    return defineTool({
+    const tool = defineTool({
       name: 'bash',
       description: bashDescription(),
       parameters: {
         description: {
           type: 'string',
-          required: true,
           description: 'Clear, concise description of what this command does in active voice, '
             + '5-10 words (shown in the UI). Examples: "ls" → "List files in current directory"; '
             + '"git status" → "Show working tree status"; "npm install" → "Install package dependencies".',
@@ -654,6 +642,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       presentCall: presentBashCall,
       presentResult: presentBashResult,
     })
+    // Keep the model's required fields separate from the schema defineTool uses for execution and replay.
+    return { ...tool, parameters: { ...tool.parameters, required: ['description', 'command'] } }
   }
 
   // The background surface follows the registry. The foreground-only variant

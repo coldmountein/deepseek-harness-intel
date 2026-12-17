@@ -1,7 +1,7 @@
 /**
- * The Connectors tab imports the MCP servers of the Codex, Claude Code, Kimi Code, and ZCode configuration files. The
- * Host reads the files that `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `KIMI_CODE_HOME`, and `HOME` locate, and the dialog lists
- * the servers of one tool at a time, by name. A picked server becomes a server row of the profile patch that carries
+ * The Connectors tab imports the MCP servers of the Codex, Claude Code, Kimi Code, ZCode, and Antigravity configuration
+ * files. The Host reads the files that `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `KIMI_CODE_HOME`, and `HOME` locate, and the
+ * dialog lists the servers of one tool at a time, by name. A picked server becomes a server row of the profile patch that carries
  * its URL, and none of its headers. A later import lists no server that a row already holds, and tags a server whose
  * name a row holds with another URL.
  */
@@ -38,15 +38,20 @@ it('lists the servers of each tool\'s file by name, one tool at a time, imports 
   onTestFinished(() => notes.close())
   const maps = await startHttpMcpFixture()
   onTestFinished(() => maps.close())
+  const sheets = await startHttpMcpFixture()
+  onTestFinished(() => sheets.close())
 
   const codexHome = join(root, 'codex')
   const claudeConfigDir = join(root, 'claude')
   const kimiCodeHome = join(root, 'kimi')
-  // ZCode keeps its file in `.zcode/cli` under the home directory, which `HOME` names for it.
+  // ZCode and Antigravity keep their files under the home directory, which `HOME` names for them.
   const home = join(root, 'home')
   const zcodeDirectory = join(home, '.zcode', 'cli')
+  const antigravityDirectory = join(home, '.gemini', 'config')
   const project = join(root, 'project')
-  for (const directory of [codexHome, claudeConfigDir, kimiCodeHome, zcodeDirectory, project]) await mkdir(directory, { recursive: true })
+  for (const directory of [codexHome, claudeConfigDir, kimiCodeHome, zcodeDirectory, antigravityDirectory, project]) {
+    await mkdir(directory, { recursive: true })
+  }
   await writeFile(join(codexHome, 'config.toml'), [
     '[mcp_servers.docs]',
     `url = "${docs.url}"`,
@@ -69,6 +74,12 @@ it('lists the servers of each tool\'s file by name, one tool at a time, imports 
   await writeFile(join(zcodeDirectory, 'config.json'), JSON.stringify({
     mcp: { servers: { maps: { type: 'http', url: maps.url, headers: { Authorization: 'Bearer fixture-token' } } } },
   }))
+  await writeFile(join(antigravityDirectory, 'mcp_config.json'), JSON.stringify({
+    mcpServers: {
+      sheets: { serverUrl: sheets.url, headers: { Authorization: 'Bearer fixture-token' } },
+      drive: { url: 'https://drive.example/mcp', disabled: true },
+    },
+  }))
 
   const scaffold = await launchWebScaffold({
     profile: { packages: [], bundles: [BUNDLE] },
@@ -89,17 +100,18 @@ it('lists the servers of each tool\'s file by name, one tool at a time, imports 
   await connectFreshWorkspaceZh(page, scaffold.workspaceCwd)
   await page.getByRole('navigation', { name: '全局面板' }).getByRole('button', { name: '插件', exact: true }).click()
   const panel = page.locator('[data-plugin-panel]')
-  await panel.getByRole('tab', { name: '连接器', exact: true }).click()
-  const section = panel.locator('[data-custom-servers]')
-  await section.getByText('还没有自定义服务器。').waitFor()
-
-  await panel.getByRole('button', { name: '导入 MCP 服务器', exact: true }).click()
+  const connectors = panel.locator('[data-mine-group="connectors"]')
+  const openImport = async (): Promise<void> => {
+    await connectors.getByRole('button', { name: '添加 MCP 服务器', exact: true }).click()
+    await page.getByRole('menuitem', { name: '导入 MCP 服务器', exact: true }).click()
+  }
+  await openImport()
   const dialog = page.getByRole('dialog', { name: '导入 MCP 服务器', exact: true })
   await dialog.getByText('只导入名称和 URL 或命令；请求头、环境变量和认证请在导入后设置', { exact: true }).waitFor()
   const tools = dialog.getByRole('group', { name: '来源', exact: true })
   const tool = (name: string) => tools.getByRole('button', { name, exact: true })
   // The list that shows is the group its tool's button names; the lists that do not show are hidden.
-  const list = dialog.getByRole('group', { name: /^(Codex|Claude Code|Kimi Code|ZCode)$/ })
+  const list = dialog.getByRole('group', { name: /^(Codex|Claude Code|Kimi Code|ZCode|Antigravity)$/ })
   const server = (name: string) => list.getByRole('checkbox', { name, exact: true })
   // The dialog opens on Codex, whose list names its servers and nothing else of them.
   expect(await tool('Codex').getAttribute('aria-pressed')).toBe('true')
@@ -111,6 +123,11 @@ it('lists the servers of each tool\'s file by name, one tool at a time, imports 
   expect(await server('notes').isChecked()).toBe(true)
   await tool('ZCode').click()
   expect(await server('maps').isChecked()).toBe(true)
+  // A server that Antigravity has switched off is listed without a pick, and its tag says so.
+  await tool('Antigravity').click()
+  expect(await server('sheets').isChecked()).toBe(true)
+  expect(await server('drive').isChecked()).toBe(false)
+  await list.getByRole('button', { name: '已停用', exact: true }).waitFor()
 
   await tool('Claude Code').click()
   expect(await server('tracker').isChecked()).toBe(true)
@@ -125,7 +142,7 @@ it('lists the servers of each tool\'s file by name, one tool at a time, imports 
   const confirm = dialog.getByRole('button', { name: '导入', exact: true })
   expect(await files.isChecked()).toBe(false)
   await files.check()
-  await dialog.getByText('已选 6 个', { exact: true }).waitFor()
+  await dialog.getByText('已选 7 个', { exact: true }).waitFor()
   await confirm.click()
   const question = page.getByRole('dialog', { name: '运行本地命令？', exact: true })
   await question.getByText('导入后，DSH 会以你的用户权限在本机运行“node server.js”，不经过沙箱。只导入你信任的命令。', { exact: true }).waitFor()
@@ -138,25 +155,35 @@ it('lists the servers of each tool\'s file by name, one tool at a time, imports 
   await files.uncheck()
 
   // The import writes the picks of every list, and the dialog closes once every pick is imported.
-  await dialog.getByText('已选 5 个', { exact: true }).waitFor()
+  await dialog.getByText('已选 6 个', { exact: true }).waitFor()
   await confirm.click()
   await dialog.waitFor({ state: 'detached', timeout: 60_000 })
+  await panel.locator('[data-custom-server-page="docs"]').getByRole('heading', { name: '编辑 docs', exact: true }).waitFor()
+  expect(await connectors.getByRole('button', { name: 'docs', exact: true }).getAttribute('aria-current')).toBe('page')
 
   const item = (name: string, url: string) => ({
     id: `mcp-server-${name}`, name: SERVER_ROW, config: { serverName: name, transport: 'streamable-http', url, headers: {} },
   })
-  // Each row carries its URL alone: the header of a Codex, Kimi Code, or ZCode entry is not imported.
+  // Each row carries its URL alone: the header of a Codex, Kimi Code, ZCode, or Antigravity entry is not imported.
   expect(await serverItems()).toEqual([
     item('docs', docs.url), item('search', search.url), item('tracker', tracker.url), item('notes', notes.url), item('maps', maps.url),
+    item('sheets', sheets.url),
   ])
   expect(await patch()).not.toContain('fixture-token')
 
-  const row = (name: string) => section.locator(`[data-custom-server="${name}"]`)
-  await row('docs').getByText(docs.url, { exact: true }).waitFor()
-  await row('search').getByText(search.url, { exact: true }).waitFor()
-  await row('tracker').getByText(tracker.url, { exact: true }).waitFor()
-  await row('notes').getByText(notes.url, { exact: true }).waitFor()
-  await row('maps').getByText(maps.url, { exact: true }).waitFor()
+  const expand = connectors.getByRole('button', { name: /^展开其余/ })
+  if (await expand.count() > 0) await expand.click()
+  for (const [name, url] of [
+    ['docs', docs.url],
+    ['search', search.url],
+    ['tracker', tracker.url],
+    ['notes', notes.url],
+    ['maps', maps.url],
+    ['sheets', sheets.url],
+  ] as const) {
+    await connectors.getByRole('button', { name, exact: true }).click()
+    await expect.poll(() => panel.locator('[data-custom-server-page]').getByRole('textbox', { name: 'URL', exact: true }).inputValue()).toBe(url)
+  }
   // The imported row connects without the token of its source entry.
   await expect.poll(() => docs.authorization.length, { timeout: 20_000 }).toBeGreaterThan(0)
   expect(docs.authorization.every(value => value === undefined)).toBe(true)
@@ -166,7 +193,7 @@ it('lists the servers of each tool\'s file by name, one tool at a time, imports 
     await dialog.getByRole('button', { name: '取消', exact: true }).click()
     await dialog.waitFor({ state: 'detached' })
   }
-  await panel.getByRole('button', { name: '导入 MCP 服务器', exact: true }).click()
+  await openImport()
   await server('events').waitFor()
   expect(await tool('Claude Code').getAttribute('aria-pressed')).toBe('true')
   expect(await server('tracker').count()).toBe(0)
@@ -183,7 +210,7 @@ it('lists the servers of each tool\'s file by name, one tool at a time, imports 
     `url = "${search.url}"`,
     '',
   ].join('\n'))
-  await panel.getByRole('button', { name: '导入 MCP 服务器', exact: true }).click()
+  await openImport()
   await server('docs').waitFor()
   expect(await tool('Codex').getAttribute('aria-pressed')).toBe('true')
   expect(await server('docs').isDisabled()).toBe(true)
@@ -191,5 +218,5 @@ it('lists the servers of each tool\'s file by name, one tool at a time, imports 
   await list.getByRole('button', { name: '名称冲突', exact: true }).hover()
   await page.getByRole('tooltip').getByText('名称与已有的服务器“docs”冲突', { exact: true }).waitFor()
   await cancel()
-  expect(await serverItems()).toHaveLength(5)
+  expect(await serverItems()).toHaveLength(6)
 })
